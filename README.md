@@ -45,5 +45,6 @@ Approvals don't carry over, because reviews belong to a PR.
 The old PR's comments are copied to the new PR before it is closed (skip this with `skip=comments`).
 Conversation comments and review summaries are posted in their original order, each starting with who wrote it, when, and a link to the original. Names are bold rather than @mentioned, so people aren't notified again (but @mentions inside a comment still notify).
 Each review thread becomes one inline comment on the same code. Because the rebase can shift lines, the tool finds the line by its text. If the code is no longer in the diff, or the thread was already outdated, the thread is posted as a regular comment that names the file and line and quotes the end of the diff hunk.
+Resolved threads stay resolved: an inline copy is resolved on the new PR, and a regular-comment copy is labeled "resolved" and minimized, since regular comments can't be resolved.
 Bot comments are skipped, since bots usually comment on the new PR anyway. Comments that were already copied once keep their original attribution, so running `newpr` again doesn't stack headers.
 If copying fails, you get a warning and the old PR is still closed. Its comments stay on it, and the new PR links to it.

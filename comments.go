@@ -122,11 +122,20 @@ func copyComments(dir, upstream string, old *pullRequest, newURL string) {
 	if len(posts) == 0 && len(roots) == 0 {
 		return
 	}
+	resolved := map[int64]bool{}
+	if len(roots) > 0 {
+		if r, err := resolvedThreads(dir, repo, oldNum); err != nil {
+			warn("can't tell which review threads on #%d are resolved, so all are copied as open: %v", oldNum, err)
+		} else {
+			resolved = r
+		}
+	}
 	fmt.Printf("copying %d comment(s) and %d review thread(s) from #%d\n", len(posts), len(roots), oldNum)
 
 	head, _ := git(dir, "rev-parse", "HEAD")
 	base, _ := git(dir, "merge-base", "HEAD", upstream)
 	var failed int
+	var toResolve []int64 // new inline comments that start resolved threads
 	first := true
 	pause := func() {
 		// GitHub rate limits bursts of new content; space the posts out.
@@ -138,7 +147,7 @@ func copyComments(dir, upstream string, old *pullRequest, newURL string) {
 
 	for _, p := range posts {
 		pause()
-		if err := ghPost(dir, fmt.Sprintf("repos/%s/issues/%d/comments", repo, newNum), map[string]any{"body": p.body}); err != nil {
+		if _, err := ghPost(dir, fmt.Sprintf("repos/%s/issues/%d/comments", repo, newNum), map[string]any{"body": p.body}); err != nil {
 			warn("copying a comment failed: %v", err)
 			failed++
 		}
@@ -150,15 +159,32 @@ func copyComments(dir, upstream string, old *pullRequest, newURL string) {
 			continue
 		}
 		pause()
-		if postInline(dir, repo, newNum, head, base, thread[0], body) {
+		isResolved := resolved[root]
+		if id, ok := postInline(dir, repo, newNum, head, base, thread[0], body); ok {
+			if isResolved {
+				toResolve = append(toResolve, id)
+			}
 			continue
 		}
 		// The code isn't in the new diff any more; post it as a regular
-		// comment that shows where it was.
-		if err := ghPost(dir, fmt.Sprintf("repos/%s/issues/%d/comments", repo, newNum),
-			map[string]any{"body": locationHeader(thread[0]) + body}); err != nil {
+		// comment that shows where it was. Regular comments can't be
+		// resolved, so a resolved thread is labeled and minimized instead.
+		out, err := ghPost(dir, fmt.Sprintf("repos/%s/issues/%d/comments", repo, newNum),
+			map[string]any{"body": locationHeader(thread[0], isResolved) + body})
+		if err != nil {
 			warn("copying a review thread on %s failed: %v", thread[0].Path, err)
 			failed++
+			continue
+		}
+		if isResolved {
+			if err := minimizeResolved(dir, out); err != nil {
+				warn("copied a resolved thread on %s but couldn't minimize it: %v", thread[0].Path, err)
+			}
+		}
+	}
+	if len(toResolve) > 0 {
+		if err := resolveThreads(dir, repo, newNum, toResolve); err != nil {
+			warn("copied resolved threads but couldn't resolve them all on the new PR: %v", err)
 		}
 	}
 	if failed > 0 {
@@ -166,16 +192,141 @@ func copyComments(dir, upstream string, old *pullRequest, newURL string) {
 	}
 }
 
+// reviewThreadsQuery lists a PR's review threads with whether each is resolved
+// and the database ID of its first comment, which matches the REST API's
+// comment ID. gh --paginate fills in $endCursor.
+const reviewThreadsQuery = `query($owner: String!, $name: String!, $num: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $num) {
+      reviewThreads(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id isResolved comments(first: 1) { nodes { databaseId } } }
+      }
+    }
+  }
+}`
+
+type reviewThread struct {
+	ID         string
+	IsResolved bool
+	RootID     int64
+}
+
+// reviewThreads returns every review thread on PR num.
+func reviewThreads(dir, repo string, num int) ([]reviewThread, error) {
+	owner, name, _ := strings.Cut(repo, "/")
+	out, err := gh(dir, "api", "graphql", "--paginate",
+		"-f", "query="+reviewThreadsQuery, "-f", "owner="+owner, "-f", "name="+name, "-F", fmt.Sprintf("num=%d", num))
+	if err != nil {
+		return nil, err
+	}
+	var threads []reviewThread
+	dec := json.NewDecoder(strings.NewReader(out))
+	for {
+		var page struct {
+			Data struct {
+				Repository struct {
+					PullRequest struct {
+						ReviewThreads struct {
+							Nodes []struct {
+								ID         string `json:"id"`
+								IsResolved bool   `json:"isResolved"`
+								Comments   struct {
+									Nodes []struct {
+										DatabaseID int64 `json:"databaseId"`
+									} `json:"nodes"`
+								} `json:"comments"`
+							} `json:"nodes"`
+						} `json:"reviewThreads"`
+					} `json:"pullRequest"`
+				} `json:"repository"`
+			} `json:"data"`
+		}
+		if err := dec.Decode(&page); err == io.EOF {
+			return threads, nil
+		} else if err != nil {
+			return nil, fmt.Errorf("can't read gh output: %v", err)
+		}
+		for _, n := range page.Data.Repository.PullRequest.ReviewThreads.Nodes {
+			t := reviewThread{ID: n.ID, IsResolved: n.IsResolved}
+			if len(n.Comments.Nodes) > 0 {
+				t.RootID = n.Comments.Nodes[0].DatabaseID
+			}
+			threads = append(threads, t)
+		}
+	}
+}
+
+// resolvedThreads returns the first comment IDs of the resolved threads on PR num.
+func resolvedThreads(dir, repo string, num int) (map[int64]bool, error) {
+	threads, err := reviewThreads(dir, repo, num)
+	if err != nil {
+		return nil, err
+	}
+	resolved := map[int64]bool{}
+	for _, t := range threads {
+		if t.IsResolved {
+			resolved[t.RootID] = true
+		}
+	}
+	return resolved, nil
+}
+
+// resolveThreads resolves the threads on PR num that start with the given
+// comment IDs.
+func resolveThreads(dir, repo string, num int, commentIDs []int64) error {
+	threads, err := reviewThreads(dir, repo, num)
+	if err != nil {
+		return err
+	}
+	byRoot := map[int64]string{}
+	for _, t := range threads {
+		byRoot[t.RootID] = t.ID
+	}
+	var failed int
+	for _, id := range commentIDs {
+		threadID, ok := byRoot[id]
+		if !ok {
+			failed++
+			continue
+		}
+		if _, err := gh(dir, "api", "graphql",
+			"-f", "query=mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id } } }",
+			"-f", "id="+threadID); err != nil {
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d failed", failed, len(commentIDs))
+	}
+	return nil
+}
+
+// minimizeResolved hides the comment that ghPost returned as resolved.
+func minimizeResolved(dir, postOutput string) error {
+	var c struct {
+		NodeID string `json:"node_id"`
+	}
+	if err := json.Unmarshal([]byte(postOutput), &c); err != nil || c.NodeID == "" {
+		return fmt.Errorf("can't read the new comment's ID")
+	}
+	_, err := gh(dir, "api", "graphql",
+		"-f", "query=mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: RESOLVED}) { minimizedComment { isMinimized } } }",
+		"-f", "id="+c.NodeID)
+	return err
+}
+
 // postInline tries to post body as a review comment on the new PR at the
-// spot where c was on the old one. It returns false if that spot can't be
-// found or GitHub rejects it (usually because the line isn't in the diff).
-func postInline(dir, repo string, newNum int, head, base string, c reviewComment, body string) bool {
+// spot where c was on the old one, returning the new comment's ID. It returns
+// false if that spot can't be found or GitHub rejects it (usually because the
+// line isn't in the diff).
+func postInline(dir, repo string, newNum int, head, base string, c reviewComment, body string) (int64, bool) {
 	payload := map[string]any{"body": body, "commit_id": head, "path": c.Path}
 	if c.SubjectType == "file" {
 		payload["subject_type"] = "file"
 	} else {
 		if c.Line == nil {
-			return false // outdated on the old PR already
+			return 0, false // outdated on the old PR already
 		}
 		rev := head
 		if c.Side == "LEFT" {
@@ -183,7 +334,7 @@ func postInline(dir, repo string, newNum int, head, base string, c reviewComment
 		}
 		line, ok := relocate(dir, rev, c)
 		if !ok {
-			return false
+			return 0, false
 		}
 		side := c.Side
 		if side == "" {
@@ -200,7 +351,15 @@ func postInline(dir, repo string, newNum int, head, base string, c reviewComment
 			payload["start_side"] = startSide
 		}
 	}
-	return ghPost(dir, fmt.Sprintf("repos/%s/pulls/%d/comments", repo, newNum), payload) == nil
+	out, err := ghPost(dir, fmt.Sprintf("repos/%s/pulls/%d/comments", repo, newNum), payload)
+	if err != nil {
+		return 0, false
+	}
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	json.Unmarshal([]byte(out), &created)
+	return created.ID, true
 }
 
 // relocate finds the line in rev's copy of c.Path that c was on. The rebase
@@ -268,7 +427,7 @@ func entry(login, verb, when, url string, oldNum int, body string) string {
 
 // locationHeader says where a review thread was, with the end of its diff
 // hunk, for threads that can't go back on the code.
-func locationHeader(c reviewComment) string {
+func locationHeader(c reviewComment, resolved bool) string {
 	where := "`" + c.Path + "`"
 	if c.SubjectType != "file" {
 		line := c.Line
@@ -279,7 +438,11 @@ func locationHeader(c reviewComment) string {
 			where += fmt.Sprintf(" line %d", *line)
 		}
 	}
-	h := fmt.Sprintf("On %s (not in the new diff):\n", where)
+	note := "not in the new diff"
+	if resolved {
+		note = "resolved, and " + note
+	}
+	h := fmt.Sprintf("On %s (%s):\n", where, note)
 	if hunk := strings.TrimRight(c.DiffHunk, "\n"); hunk != "" {
 		lines := strings.Split(hunk, "\n")
 		if len(lines) > 5 {
@@ -322,13 +485,13 @@ func ghList[T any](dir, path string) ([]T, error) {
 	}
 }
 
-func ghPost(dir, path string, payload any) error {
+// ghPost POSTs payload as JSON to a GitHub API path and returns the response.
+func ghPost(dir, path string, payload any) (string, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return "", err
 	}
-	_, err = ghInput(dir, bytes.NewReader(data), "api", "-X", "POST", path, "--input", "-")
-	return err
+	return ghInput(dir, bytes.NewReader(data), "api", "-X", "POST", path, "--input", "-")
 }
 
 func isBot(u ghUser) bool {
