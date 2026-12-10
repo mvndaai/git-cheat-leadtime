@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,15 +17,18 @@ import (
 	"time"
 )
 
-const usage = `usage: git-cheat-leadtime [skip=fix] [base=BRANCH] [remote=NAME] [push] [newpr] [branch=NAME] [DIR]
-  skip=fix  don't ask claude to resolve conflicts; stop the rebase for manual fixing
+const usage = `usage: git-cheat-leadtime [skip=fix,comments] [base=BRANCH] [remote=NAME] [push] [newpr] [branch=NAME] [DIR]
+  skip      comma separated list of steps to skip:
+              fix       don't ask claude to resolve conflicts; stop the rebase
+                        for manual fixing
+              comments  with newpr, don't copy the old PR's comments
   base      branch to rebase onto (default: the remote's HEAD, else main or master)
   remote    remote to fetch from (default: origin)
   push      force push (with lease) when done
   newpr     move the commits to a new branch, push it and open a new PR in
             place of the branch's open PR (same title, body, base, labels,
-            assignees, reviewers), then comment on and close the old PR and
-            delete the old branch; needs gh
+            assignees, reviewers), copy its comments, then comment on and
+            close the old PR and delete the old branch; needs gh
   branch    name of the new branch for newpr (default: BRANCH-YYYYMMDD)
   DIR       repo to update (default: .)
 options may also be written -opt=VALUE or --opt=VALUE
@@ -56,6 +60,10 @@ func main() {
 	if err := run(opts); err != nil {
 		fatal(err)
 	}
+}
+
+func warn(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "git-cheat-leadtime: warning: "+format+"\n", args...)
 }
 
 func fatal(err error) {
@@ -216,7 +224,7 @@ func run(opts *options) error {
 		}
 	}
 	if oldPR != nil {
-		if err := replacePR(dir, opts.remote, branch, opts.branch, oldPR); err != nil {
+		if err := replacePR(dir, opts.remote, upstream, branch, opts.branch, oldPR, !opts.skip["comments"]); err != nil {
 			return err
 		}
 		branch = opts.branch
@@ -397,10 +405,11 @@ func findPR(dir, branch string) (*pullRequest, error) {
 }
 
 // replacePR moves the rebased commits from branch to newBranch, pushes it and
-// opens a PR from it with the same details as old. Only once that works does
-// it comment on and close old and delete branch from the remote, so a failure
-// part way leaves the old PR untouched.
-func replacePR(dir, remote, branch, newBranch string, old *pullRequest) error {
+// opens a PR from it with the same details as old, copying old's comments if
+// withComments. Only once that works does it comment on and close old and
+// delete branch from the remote, so a failure part way leaves the old PR
+// untouched.
+func replacePR(dir, remote, upstream, branch, newBranch string, old *pullRequest, withComments bool) error {
 	fmt.Printf("renaming %s to %s\n", branch, newBranch)
 	if _, err := git(dir, "branch", "-m", branch, newBranch); err != nil {
 		return fmt.Errorf("renaming the branch failed: %v", err)
@@ -449,6 +458,9 @@ func replacePR(dir, remote, branch, newBranch string, old *pullRequest) error {
 		return fmt.Errorf("creating the new PR failed, so #%d was left open: %v", old.Number, err)
 	}
 	newURL = lastLine(newURL)
+	if withComments {
+		copyComments(dir, upstream, old, newURL)
+	}
 
 	num := fmt.Sprint(old.Number)
 	fmt.Printf("closing PR #%d\n", old.Number)
@@ -526,8 +538,14 @@ func branchExists(dir, remote, name string) bool {
 
 // gh runs the gh CLI in dir. On failure the error includes gh's stderr.
 func gh(dir string, args ...string) (string, error) {
+	return ghInput(dir, nil, args...)
+}
+
+// ghInput is gh with stdin read from in.
+func ghInput(dir string, in io.Reader, args ...string) (string, error) {
 	c := exec.Command("gh", args...)
 	c.Dir = dir
+	c.Stdin = in
 	var stderr bytes.Buffer
 	c.Stderr = &stderr
 	out, err := c.Output()
